@@ -156,6 +156,15 @@ def main():
     parser.add_argument('--patched-main', type=Path,
                         help='运行自建补丁固件（EG165050.BIN，需同名 .json 报告）；先用原厂 --main 与报告逐字节核对，通过才加载')
     parser.add_argument('--out', required=True, type=Path, help='新的 output/ 子目录')
+    parser.add_argument('--nor-image', type=Path,
+                        help='相机整片 NOR 备份（64 MiB，output/ 下，只读）：组合出运行用副本，提供真实引导区、设置记录和传感器调整数据；'
+                             '固件写 NOR 只写进副本，结束后在 result.json 记录改动的块')
+    parser.add_argument('--power-off', type=int, metavar='SECONDS', default=0,
+                        help='最后一步：清除电源开关位（0xC1F995C4 组 0 的 0x200，原厂 0x101ED678 提交），再让固件自行运行这么多主机秒，记录关机过程')
+    parser.add_argument('--power-off-sysc', default='7:0',
+                        help='关机步骤里依次投递的 Sysc 命令（0x1005F450），命令:参数，逗号分隔，十六进制命令号')
+    parser.add_argument('--nor-selftest', action='store_true',
+                        help='需 --nor-image：画面建立后调用原厂 NOR 驱动擦除块 0x10A、写缓冲编程 128 字并读回核对')
     parser.add_argument('--seconds', type=int, default=120)
     parser.add_argument('--trace-tasks', action='store_true', help='Q2：观察主要任务入口和 GUISRV 主循环等待点')
     parser.add_argument('--skip-processing-init', action='store_true', help='显式辅助：102e0b70 返回原厂失败值 6，跳过处理单元初始化')
@@ -183,6 +192,10 @@ def main():
                         help='Q3 诊断：未建模图像传感器；跳过并记录 CSEQ 设备错误报告 0x34-0x36/0x3E-0x44（1020327c 强制返回）')
     parser.add_argument('--card-standin', action='store_true',
                         help='Q3 诊断：未建模 SD 卡；介质状态查询 102abfc2 强制返回 1（无卡）并记录')
+    parser.add_argument('--q4-guest-settle', type=int, default=0, metavar='MS',
+                        help='Q4: observe in fixed guest-time steps of MS ms and press the next key only after '
+                             'three equal frames and an unchanged native menu page/row (0: host-time slices, '
+                             'the previous behaviour)')
     parser.add_argument('--q4-keys', default='',
                         help='Q4：拍摄画面出现后经原厂 AO 入口依次按键并逐张截图，如 menu,left,down*6,right')
     parser.add_argument('--q4-require-change', action='store_true', help='Q4：仅当画面相对按键前改变且连续稳定时标记通过')
@@ -304,6 +317,13 @@ def main():
         except (OSError, ValueError) as exc:
             parser.error(f'--synthetic-calibration: {exc}')
         liveview_env['Z5_SYNTHETIC_CALIBRATION'] = str(calibration_path)
+    if args.nor_selftest and not args.nor_image:
+        parser.error('--nor-selftest needs --nor-image')
+    if args.nor_image:
+        if args.synthetic_calibration:
+            parser.error('--nor-image already holds the adjustment data; drop --synthetic-calibration')
+        if not args.nor_image.resolve().is_relative_to(output_root()):
+            parser.error('--nor-image must be below output/')
     if args.lv_background:
         liveview_env['Z5_LV_BACKGROUND'] = str(args.lv_background.resolve())
     for part in filter(None, args.liveview_hw_test.split(',')):
@@ -366,6 +386,8 @@ def main():
             trace_filter = dict(register=reg, start=start, end=end)
         except ValueError as exc:
             parser.error(f'invalid --q4-trace-filter: {exc}')
+    if args.q4_guest_settle and not (100 <= args.q4_guest_settle <= 2000 and q4_keys):
+        parser.error('--q4-guest-settle must be 100..2000 ms and needs --q4-keys')
     if not 0 <= args.q4_min_guest_ms <= 60000:
         parser.error('--q4-min-guest-ms must be 0..60000')
     if not max(1, args.q4_min_guest_ms) <= args.q4_max_guest_ms <= 120000:
@@ -401,6 +423,16 @@ def main():
     sys.path.insert(0, str(project / 'tools'))
     from rsp import Remote
     out.mkdir(parents=True)
+    nor_composed = None
+    if args.nor_image:
+        import nor_image
+        try:
+            nor_composed = nor_image.compose(args.nor_image.read_bytes(), loaded)
+        except ValueError as exc:
+            parser.error(f'--nor-image: {exc}')
+        with (out / 'nor.bin').open('xb') as f:
+            f.write(nor_composed)
+        liveview_env.update(Z5_NOR_IMAGE=str(out / 'nor.bin'), Z5_NOR_WRITEBACK='1')
     port, qmp_port = free_port(), free_port()
     command = [build['binary'], '-M', 'nikon-z5-display', '-smp', '2', '-display', 'none',
                '-serial', 'none', '-monitor', 'none', '-nic', 'none', '-bios', str(firmware_path),
@@ -453,6 +485,10 @@ def main():
                  q4_mailbox_probe=args.q4_mailbox_probe,
                  mailbox_self_test=args.mailbox_self_test,
                  q4_min_guest_ms=args.q4_min_guest_ms,
+                 q4_guest_settle=args.q4_guest_settle,
+                 nor_selftest=args.nor_selftest,
+                 power_off=bool(args.power_off), power_off_seconds=args.power_off,
+                 power_off_sysc=[(-1 if c == 'busy' else -2 if c == 'net' else -3 if c == 'life' else int(c, 16), int(p, 16) if c == 'busy' else int(p, 0)) for c, p in (x.split(':') for x in filter(None, args.power_off_sysc.split(',')))],
                  q4_max_guest_ms=args.q4_max_guest_ms,
                  q4_trace_keys=args.q4_trace_keys,
                  q4_trace_filter=trace_filter,
@@ -608,7 +644,12 @@ def main():
                                     (0x10300000, 0xCC700000, 0x400000, 0),
                                     (0x11F45090, 0x80300000, 0x27800, 0)]:
                                 # ROM copies may contain our verified edits: compare with the loaded image.
-                                expected = b'\xff' * prefix + loaded[src + prefix - BASE:src + size - BASE]
+                                if nor_composed is not None:
+                                    # Real boot block from the NOR image instead of the erased prefix.
+                                    prefix = 0
+                                    expected = nor_composed[src - 0x10000000:src - 0x10000000 + size]
+                                else:
+                                    expected = b'\xff' * prefix + loaded[src + prefix - BASE:src + size - BASE]
                                 actual = remote.memory(dst, size)
                                 checks.append(dict(source=hex(src), destination=hex(dst), size=size,
                                     erased_prefix=prefix, matches=actual == expected,
@@ -683,6 +724,11 @@ def main():
             state['elapsed_seconds'] = round(time.monotonic() - started, 3)
             from m0_baseline import observation_summary
             state['observation_summary'] = observation_summary(state)
+            if nor_composed is not None:
+                import nor_image
+                state['nor_image'] = dict(source=str(args.nor_image.resolve()), **nor_image.summary(nor_composed),
+                                          changed_blocks=nor_image.changed_blocks(
+                                              nor_composed, (out / 'nor.bin').read_bytes()))
             with (out / 'result.json').open('x', encoding='utf-8') as report:
                 json.dump(state, report, indent=2)
                 report.write('\n')

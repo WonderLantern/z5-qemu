@@ -8,6 +8,23 @@ from q3_display import frame_stats, q3_accepted, q4_frame_settled, guest_elapsed
 
 
 class DisplayTests(unittest.TestCase):
+    def test_guest_settle_needs_three_equal_frames_and_menu_states(self):
+        from q3_display import q4_guest_settled
+        menu = (0x12, 3, 2)
+        self.assertFalse(q4_guest_settled('p', ['a', 'a'], [menu, menu], True, False, 5000, 0))
+        self.assertTrue(q4_guest_settled('p', ['x', 'a', 'a', 'a'], [None, menu, menu, menu], True, False, 5000, 0))
+        self.assertFalse(q4_guest_settled('p', ['a', 'a', 'a'], [menu, (0x12, 4, 2), menu], True, False, 5000, 0))
+        self.assertFalse(q4_guest_settled('p', ['a', 'a', 'a'], [menu] * 3, True, False, 1000, 6000))
+        self.assertFalse(q4_guest_settled('p', ['a', 'a', 'a'], [menu] * 3, False, False, 5000, 0))   # blank frame
+        self.assertFalse(q4_guest_settled('a', ['a', 'a', 'a'], [menu] * 3, True, True, 5000, 0))     # no change
+        self.assertTrue(q4_guest_settled('p', ['a', 'a', 'a'], [None] * 3, True, True, 5000, 0))      # outside menu
+
+    def test_menu_key_reduces_snapshot(self):
+        from q3_display import q4_menu_key
+        self.assertIsNone(q4_menu_key(None))
+        self.assertEqual(q4_menu_key(dict(status='empty', count=0)), 'empty')
+        self.assertEqual(q4_menu_key(dict(status='ok', count=2, page=dict(page_id=0x55, row=4))), (0x55, 4, 2))
+
     def test_sensor_trace_noisy_point_cannot_hide_later_request(self):
         from q3_display import reserve_sensor_trace_record
         counts = {}
@@ -37,6 +54,13 @@ class DisplayTests(unittest.TestCase):
                        (0, 0, b'\x01\0', b'\0\0', b'\x01\0\0\0'),
                        (0, 0, b'\0\0', b'\0\0', b'\0\0\0\0')):
             with self.assertRaises(ValueError): validate_startup_environment(*values)
+
+    def test_startup_environment_accepts_real_nor_limits(self):
+        from q3_display import validate_startup_environment
+        # 2026-12-01 run with the camera's NOR image: ADC minimum 164, thermal limit 1072, settings loaded.
+        self.assertEqual(validate_startup_environment(164, 1072, b'\0\0', b'\0\0', bytes(4)), (b'\xa5\0', None))
+        with self.assertRaises(ValueError):
+            validate_startup_environment(164, 1072, b'\0\0', b'\0\0', b'\x01\0\0\0')
 
     def test_explicit_screen_fingerprint_gates_expected_image(self):
         from q3_display import frame_expectation_met, parse_frame_expectations
@@ -164,7 +188,10 @@ class DisplayTests(unittest.TestCase):
         # C1.50 AO table 0x1072FE84 / ID_SW names; identical to the Z7 emulator's KEYS
         self.assertEqual(Q4_KEYS, {'right': 34, 'left': 35, 'up': 36, 'down': 37,
                                    'menu': 67, 'play': 68, 'delete': 69, 'i': 72, 'ok': 74,
-                                   'help': 70, 'disp': None, 'half_press': None, 'zoom_in': 75, 'zoom_out': 76})
+                                   'help': 70, 'disp': None, 'half_press': None, 'zoom_in': 75, 'zoom_out': 76,
+                                   # non-AO inputs (2026-11-28): eye sensor setter and rotary encoders
+                                   'eye_on': None, 'eye_off': None, 'eye_auto': None,
+                                   **{f'dial{n}': None for n in range(6)}})
         press = [0] * 8
         press[Q4_KEYS['menu'] // 32] = 1 << (Q4_KEYS['menu'] % 32)
         self.assertEqual(press[2], 1 << 3)   # the bit the Q3 startup MENU press already used

@@ -40,6 +40,15 @@ typedef struct NikonSerialSink {
 typedef struct NikonLabState {
     const NikonZ5Profile *model;
     MemoryRegion main_rom;
+    /* Z5_NOR_IMAGE: whole 64 MiB NOR at 0x10000000 (see z5_nor_* below). */
+    MemoryRegion nor;
+    uint8_t *nor_data;
+    FILE *nor_writeback;
+    unsigned nor_state, nor_buf_left, nor_buf_count;
+    uint32_t nor_buf_sector;
+    uint32_t nor_buf_addr[512];
+    uint16_t nor_buf_data[512];
+    uint64_t nor_programs, nor_erases;
     gchar *calibration_input;
     uint32_t processing_init_regs[0x1000 / 4];
     uint32_t processing_init_command;
@@ -169,7 +178,7 @@ typedef struct NikonLabState {
     QEMUTimer *image_process_timer;
     QEMUTimer *image_drain_timer;
     unsigned image_drain_requests;
-    uint32_t recovery_config[256];
+    uint32_t recovery_config[320];
     QEMUTimer *clock_timer;
     uint32_t clock_transaction;
     uint32_t engine_regs[9];
@@ -196,9 +205,33 @@ static void nikon_image_process_schedule(NikonLabState *s);
 static bool nikon_image_process_ready(NikonLabState *s);
 static void nikon_image_raw_irq(NikonLabState *s);
 
+/* Experiment switch Z5_DISPLAY_DISCOVER=1 (off by default): unmodeled 32-bit accesses in the display block
+ * 0x20140000..0x2014ffff are logged with the guest PC and retained instead of stopping, to list in one run what
+ * a firmware path (e.g. the LCD -> EVF switch) touches. Values read back are only what the guest wrote: this is a
+ * discovery aid, never a device model. */
+static uint32_t z5_display_discover_mem[0x10000 / 4];
+static bool z5_display_discover(hwaddr addr, unsigned size)
+{
+    static int on = -1;
+    if (on < 0) { on = !g_strcmp0(getenv("Z5_DISPLAY_DISCOVER"), "1"); }
+    return on && size == 4 && !(addr & 3) && addr >= 0x20140000 && addr < 0x20150000;
+}
+
+static void z5_display_discover_log(hwaddr addr, bool write, uint32_t value)
+{
+    uint32_t pc = current_cpu ? ARM_CPU(current_cpu)->env.regs[15] : 0;
+    fprintf(stderr, "Z5_DISPLAY_DISCOVER %s addr=0x%08" HWADDR_PRIx " value=0x%08x pc=0x%08x\n",
+            write ? "write" : "read", addr, value, pc);
+}
+
 static void nikon_unknown_access(NikonLabState *s, hwaddr addr, unsigned size, bool write,
                               uint64_t value)
 {
+    if (current_cpu && z5_display_discover(addr, size)) {
+        if (write) { z5_display_discover_mem[(addr - 0x20140000) / 4] = value; }
+        z5_display_discover_log(addr, write, write ? value : z5_display_discover_mem[(addr - 0x20140000) / 4]);
+        return;
+    }
     if (!current_cpu) {
         /* GDB may scan before the ROM while unwinding. Reject the diagnostic
          * transaction; never invent bytes or terminate a stopped guest. */
@@ -2301,8 +2334,10 @@ static void nikon_copy_complete(void *opaque)
         uint32_t len = r[0] + 1, src = r[1], dst = r[2];
         uint8_t *buf = g_malloc(len);
         /* Missing first 128 KiB is explicitly erased input, just like the
-         * absent persistent flash; present payload bytes are copied exactly. */
-        unsigned prefix = src >= 0x10000000 && src < 0x10020000 ? MIN(len, 0x10020000 - src) : 0;
+         * absent persistent flash; present payload bytes are copied exactly.
+         * With Z5_NOR_IMAGE the boot block is real and copied as is. */
+        unsigned prefix = !s->nor_data && src >= 0x10000000 && src < 0x10020000 ?
+                          MIN(len, 0x10020000 - src) : 0;
         memset(buf, 0xff, prefix);
         if (prefix < len) { cpu_physical_memory_read(src + prefix, buf + prefix, len - prefix); }
         cpu_physical_memory_write(dst, buf, len);
@@ -2352,6 +2387,7 @@ static bool nikon_copy_access(NikonLabState *s, hwaddr addr, unsigned size,
             uint32_t *r = s->copy_regs[ch];
             uint64_t len = (uint64_t)r[0] + 1;
             bool source_ok = (r[1] >= 0x10000000 && (uint64_t)r[1] + len <= 0x12121000) ||
+                             (s->nor_data && r[1] >= 0x10000000 && (uint64_t)r[1] + len <= 0x14000000) ||
                              (s->calibration_input && r[1] >= 0x13e80000 &&
                               (uint64_t)r[1] + len <= 0x14000000) ||
                              nikon_copy_ram_range(r[1], len);
@@ -2726,23 +2762,37 @@ static void nikon_lcd_present(void *opaque)
      * model this two-plane420 layout as NV12 (packing still experimental). */
     bool nv12 = r[0x200/4] == 0x300004;
     static uint64_t last_lcd_config = UINT64_MAX;
-    uint64_t lcd_config = ((uint64_t)r[0x204/4] << 32) | r[0x200/4];
+    uint64_t lcd_config = ((uint64_t)r[0x204/4] << 32) | r[0x200/4] | (uint64_t)(r[0x1100/4] & 3) << 30;
     if (s->z5_profile && lcd_config != last_lcd_config) {
         last_lcd_config = lcd_config;
-        fprintf(stderr, "Z5_LCD_CONFIG size=%ux%u format=%x enabled=%x/%x y=%x uv=%x overlay_size=%x\n", w, h, r[0x200/4], r[0x1200/4], r[0x110/4], ya, ua, r[0x2204/4]);
+        fprintf(stderr, "Z5_LCD_CONFIG size=%ux%u format=%x enabled=%x/%x y=%x uv=%x overlay_size=%x mode=%u\n", w, h, r[0x200/4], r[0x1200/4], r[0x110/4], ya, ua, r[0x2204/4], r[0x1100/4] & 3);
     }
     /* C1.50 10284f36 writes native720x480/300100. Captured GPU105
      * targets the identical Y base, with UV at Y+720*480 and stride720:
      * full-height interleaved UV. Bit8 color processing is not bit-accurate;
      * retain the inherited functional BT.601 conversion and native overlays. */
-    bool z5_native_lcd = s->z5_profile && w == 720 && h == 480 && r[0x200/4] == 0x300100;
+    /* B24 camera (DIAG19/20): the same instance drives the EVF in mode 3 (+0x1100) with a 1280x960 300100
+     * source, strides 1280/1280, overlay 1280x960 with strides 2560/1280 (rear LCD: mode 1, 720x480). The firmware
+     * selects it from the eye sensor state (0xC1808458, 10246bbe). */
+    bool z5_native_evf = s->z5_profile && w == 1280 && h == 960 && r[0x200/4] == 0x300100 &&
+                         (r[0x1100/4] & 3) == 3;
+    bool z5_native_lcd = s->z5_profile && ((w == 720 && h == 480) || z5_native_evf) && r[0x200/4] == 0x300100;
     bool legacy_lcd = w == 1024 && (h == 682 || h == 680) &&
                       (r[0x200/4] == 0x300000 || nv12);
     unsigned uvh = nv12 ? h/2 : h;
     if (!(r[0x1200/4] & 1) || !(r[0x110/4] & 1) || !(z5_native_lcd || legacy_lcd) ||
         ys != w || us != w ||
         !nikon_gpu_range(ya, (uint64_t)ys*h, false) ||
-        !nikon_gpu_range(ua, (uint64_t)us*uvh, false)) { return; }
+        !nikon_gpu_range(ua, (uint64_t)us*uvh, false)) {
+        /* No scanout for this configuration, but an enabled output still has frame timing. The EVF -> LCD switch
+         * passes through mode 1 with the 1280x960 source still set and waits for the frame event (102442e4)
+         * before reprogramming the source; without it the switch never completes. */
+        if (s->z5_profile && (r[0x1200/4] & 1) && (r[0x1100/4] & 3)) {
+            r[0x1214/4] |= 1U << 16;
+            nikon_display_irq_update(s);
+        }
+        return;
+    }
     g_autofree uint8_t *yp = g_malloc((size_t)ys*h), *up = g_malloc((size_t)us*uvh);
     cpu_physical_memory_read(ya, yp, (size_t)ys*h);
     cpu_physical_memory_read(ua, up, (size_t)us*uvh);
@@ -2766,7 +2816,7 @@ static void nikon_lcd_present(void *opaque)
                   (pixel[0]<<16) | (pixel[1]<<8) | pixel[2]);
         }
     }
-    if (s->z5_lv_background && z5_native_lcd) {
+    if (s->z5_lv_background && z5_native_lcd && !z5_native_evf) {   /* the reference picture is 720x480 */
         bool uniform = true;
         for (size_t i = 1; i < (size_t)ys * h && uniform; i++) { uniform = yp[i] == yp[0]; }
         for (size_t i = 2; i < (size_t)us * uvh && uniform; i++) { uniform = up[i] == up[i & 1]; }
@@ -3082,6 +3132,12 @@ retained:
     nikon_mmio_trace(addr, size, write, *value);
     return true;
 rejected:
+    if (z5_display_discover(addr, size)) {
+        z5_display_discover_log(addr, write, write ? *value : s->display_regs[index]);
+        if (write) { s->display_regs[index] = *value; }
+        else { *value = s->display_regs[index]; }
+        return true;
+    }
     nikon_unknown_access(s, addr, size, write, *value);
     return true;
 }
@@ -3263,14 +3319,33 @@ static bool nikon_recovery_config_access(NikonLabState *s, hwaddr addr, unsigned
         { 0x20205308, 3 }, /* 1008dcae clears low two enable bits */
         { 0x20203010, 0, true }, /* 10108e70 initial disable */
         { 0x20141100, 3 }, { 0x20145100, 3 }, /* 102410d4 config, 10241004 getter */
-        { 0x20140000, 0, true }, { 0x20144000, 0, true },
-        { 0x20142000, 0, true }, { 0x20146000, 0, true },
-        { 0x20143000, 0, true }, { 0x20147000, 0, true }, /* 1024104c */
-        { 0x20141000, 0, true }, { 0x20145000, 0, true },
+        /* 1024104c clears; 10284be8 (output switch, e.g. LCD -> EVF on the eye sensor) writes 1 to the selected
+         * blocks, then waits (10232936) before reprogramming them. Retained as a write-only hold latch. */
+        { 0x20140000, 1, true }, { 0x20144000, 1, true },
+        { 0x20142000, 1, true }, { 0x20146000, 1, true },
+        { 0x20143000, 1, true }, { 0x20147000, 1, true },
+        { 0x20141000, 1 }, { 0x20145000, 1 }, /* readable: 1028555c tests it as "block running" */
         { 0x2014d100, 1 }, /* 102434cc: configuration hold, write then clear after delay */
         { 0x2014d200, UINT32_MAX, true }, /* 102434de/f0 configuration under hold */
         { 0x2014c0a0, 1, true }, /* 102436f0/fc enable/disable, no external output modeled */
-        { 0x2014e000, 0, true }, /* 10241074..88 */
+        /* EVF panel interface, programmed by 10286f44..10287220 when the eye sensor selects the finder
+         * (LCD -> EVF, display mode 3). Listed with Z5_DISPLAY_DISCOVER=1 (2026-11-28); the camera's B24 record
+         * (DIAG20 / DIAG01) holds the same +0x400..+0x408 words 05061505 07060c04 00000012. Configuration words
+         * are retained without device semantics; +0x0a4 is read back (10287220), +0x0b0 reads 0 (1028722c,
+         * status: no error assumed, camera_verified: false). */
+        { 0x2014c004, 1, true }, { 0x2014c008, 0xff, true }, { 0x2014c00c, 0xff, true },
+        { 0x2014c010, 0xff, true }, { 0x2014c014, 0xff, true }, { 0x2014c018, 0xff, true },
+        { 0x2014c02c, UINT32_MAX, true }, { 0x2014c034, UINT32_MAX, true },
+        { 0x2014c038, UINT32_MAX, true }, { 0x2014c03c, UINT32_MAX, true }, { 0x2014c040, UINT32_MAX, true },
+        { 0x2014c044, UINT32_MAX, true }, { 0x2014c048, UINT32_MAX, true }, { 0x2014c04c, UINT32_MAX, true },
+        { 0x2014c050, UINT32_MAX, true }, { 0x2014c054, UINT32_MAX, true }, { 0x2014c058, UINT32_MAX, true },
+        { 0x2014c05c, UINT32_MAX, true }, { 0x2014c060, UINT32_MAX, true }, /* 1028709a..d6 timing */
+        { 0x2014c090, UINT32_MAX, true }, { 0x2014c098, UINT32_MAX, true }, { 0x2014c09c, UINT32_MAX, true },
+        { 0x2014c0a4, 3 }, { 0x2014c0ac, UINT32_MAX, true }, { 0x2014c0b0, 0 },
+        { 0x2014c0c8, UINT32_MAX, true }, { 0x2014c100, UINT32_MAX, true },
+        { 0x2014c400, UINT32_MAX, true }, { 0x2014c404, UINT32_MAX, true }, { 0x2014c408, UINT32_MAX, true },
+        { 0x2014d000, 0, true }, /* 10286ca8 clears */
+        { 0x2014e000, 1, true }, /* 10241074..88 clear; 10284be8 hold (bit 5 of its mask) */
         { 0x2016c000, 6, false, 1 }, { 0x2016c018, 0xf2, true, 1 }, /* 1025ad06 */
         { 0x2016c0a4, 8, true, 1 }, { 0x2016c0cc, 0xff, true, 1 },
         { 0x2016c0ac, 0xff, true, 1 }, { 0x2016c0b0, 0xff, true, 1 },
@@ -3470,6 +3545,7 @@ static uint64_t nikon_unknown_read(void *opaque, hwaddr addr, unsigned size)
         return s->early_control[index];
     }
     nikon_unknown_access(s, addr, size, false, 0);
+    if (z5_display_discover(addr, size)) { return z5_display_discover_mem[(addr - 0x20140000) / 4]; }
     return 0; /* Shutdown is requested; this is not a validated register value. */
 }
 
@@ -3605,10 +3681,276 @@ static void nikon_map_pool(MemoryRegion *sysmem, MemoryRegion *ram, MemoryRegion
     memory_region_add_subregion(sysmem, base, alias);
 }
 
+/* Z5_NOR_IMAGE=<64 MiB file> (2026-12-01): the whole parallel NOR at 0x10000000..0x13FFFFFF instead of the
+ * MAIN-only ROM plus "absent flash reads 0xFF". The file is a full read-out of a camera (boot block, MAIN,
+ * settings records, exception log, sensor adjustment data at 0x13E80000) with MAIN replaced by the payload
+ * given with -bios; the launcher composes it and checks it, this model checks MAIN again.
+ *
+ * Command set: 16-bit AMD/Spansion as used by the stock driver (ROM 0x1211C100, z5mod-plus
+ * research/sapp-recovery/nor-driver-2026-11-30.md): unlock AA@0xAAA / 55@0x554, F0 reset, 90 autoselect,
+ * 98@0xAA CFI, A0 word program, 25..29 write-buffer program, 80..30 sector erase. ID 0x0089 / 0x227E-2223-2201
+ * and CFI size 2^26, buffer 2^10, one region of 512 x 128 KiB were read on the camera by Ca49 (camera_verified).
+ * Other CFI words are typical datasheet values for this part class, not measured. Program and erase complete
+ * at once, so the driver's DQ7 data polling reads final data. Program ANDs bits like the chip. Block 0 (boot
+ * block) is never programmed or erased here: such a command stops the emulator. Chip erase and unlock bypass
+ * also stop. Z5_NOR_WRITEBACK=1 writes changes back to the image file (the launcher's private copy). */
+enum { Z5_NOR_READ, Z5_NOR_UNLOCK1, Z5_NOR_UNLOCK2, Z5_NOR_AUTOSELECT, Z5_NOR_CFI, Z5_NOR_PROGRAM,
+       Z5_NOR_ERASE_SETUP, Z5_NOR_ERASE_UNLOCK1, Z5_NOR_ERASE_UNLOCK2, Z5_NOR_BUFFER_COUNT, Z5_NOR_BUFFER_DATA,
+       Z5_NOR_BUFFER_CONFIRM };
+#define Z5_NOR_BASE   0x10000000u
+#define Z5_NOR_SIZE   0x04000000u
+#define Z5_NOR_BLOCK  0x00020000u
+
+static uint16_t z5_nor_cfi(unsigned word)
+{
+    static const uint8_t table[0x31] = {
+        [0x10] = 'Q', [0x11] = 'R', [0x12] = 'Y',
+        [0x13] = 0x02, [0x15] = 0x40,                    /* AMD primary command set, extended table at 0x40 */
+        [0x1b] = 0x27, [0x1c] = 0x36,                    /* VCC 2.7..3.6 V (typical, not measured) */
+        [0x1f] = 0x08, [0x20] = 0x0a, [0x21] = 0x0a, [0x22] = 0x13,
+        [0x23] = 0x01, [0x24] = 0x02, [0x25] = 0x02, [0x26] = 0x02,
+        [0x27] = 0x1a,                                   /* Ca49: 2^26 bytes */
+        [0x28] = 0x02,                                   /* x8/x16 interface */
+        [0x2a] = 0x0a,                                   /* Ca49: write buffer 2^10 bytes */
+        [0x2c] = 0x01,                                   /* Ca49: one erase region */
+        [0x2d] = 0xff, [0x2e] = 0x01,                    /* Ca49: 512 blocks */
+        [0x2f] = 0x00, [0x30] = 0x02,                    /* Ca49: 0x200 x 256 = 128 KiB */
+    };
+    return word < sizeof(table) ? table[word] : 0;
+}
+
+static void z5_nor_stop(NikonLabState *s, hwaddr off, uint64_t value, const char *why)
+{
+    fprintf(stderr, "Z5_NOR_STOP %s addr=0x%08" HWADDR_PRIx " value=0x%04" PRIx64 " state=%u\n",
+            why, Z5_NOR_BASE + off, value, s->nor_state);
+    nikon_unknown_access(s, Z5_NOR_BASE + off, 2, true, value);
+}
+
+static void z5_nor_changed(NikonLabState *s, uint32_t off, uint32_t len)
+{
+    memory_region_flush_rom_device(&s->nor, off, len);
+    if (s->nor_writeback) {
+        if (fseek(s->nor_writeback, off, SEEK_SET) || fwrite(s->nor_data + off, 1, len, s->nor_writeback) != len ||
+            fflush(s->nor_writeback)) {
+            error_report("Z5_NOR writeback failed at 0x%08x", off);
+            exit(1);
+        }
+    }
+}
+
+static void z5_nor_set_mode(NikonLabState *s, unsigned state)
+{
+    bool array = state != Z5_NOR_AUTOSELECT && state != Z5_NOR_CFI;
+    if (array != (s->nor_state != Z5_NOR_AUTOSELECT && s->nor_state != Z5_NOR_CFI)) {
+        memory_region_rom_device_set_romd(&s->nor, array);
+    }
+    s->nor_state = state;
+}
+
+static bool z5_nor_block_ok(NikonLabState *s, hwaddr off, uint64_t value, const char *what)
+{
+    if (off < Z5_NOR_BLOCK) {
+        z5_nor_stop(s, off, value, what);
+        return false;
+    }
+    return true;
+}
+
+static void z5_nor_program_word(NikonLabState *s, uint32_t off, uint16_t data)
+{
+    uint16_t old = lduw_le_p(s->nor_data + off);
+    stw_le_p(s->nor_data + off, old & data);
+    s->nor_programs++;
+}
+
+static uint64_t z5_nor_read(void *opaque, hwaddr off, unsigned size)
+{
+    NikonLabState *s = opaque;
+    uint64_t value = 0;
+    for (unsigned i = 0; i < size; i += 2) {
+        unsigned word = ((off + i) & 0xffff) >> 1;
+        uint16_t w;
+        if (s->nor_state == Z5_NOR_AUTOSELECT) {
+            w = word == 0x00 ? 0x0089 : word == 0x01 ? 0x227e : word == 0x0e ? 0x2223 :
+                word == 0x0f ? 0x2201 : 0;
+        } else if (s->nor_state == Z5_NOR_CFI) {
+            w = z5_nor_cfi(word);
+        } else {
+            w = lduw_le_p(s->nor_data + ((off + i) & ~1));
+        }
+        value |= (uint64_t)w << (8 * i);
+    }
+    if (size == 1) { value = (off & 1) ? (value >> 8) & 0xff : value & 0xff; }
+    return value;
+}
+
+static void z5_nor_write16(NikonLabState *s, hwaddr off, uint16_t v)
+{
+    unsigned word = (off & 0xfff) >> 1;
+    uint32_t sector = off & ~(Z5_NOR_BLOCK - 1);
+    if (v == 0xf0 && s->nor_state != Z5_NOR_PROGRAM && s->nor_state != Z5_NOR_BUFFER_DATA &&
+        s->nor_state != Z5_NOR_BUFFER_COUNT) {
+        z5_nor_set_mode(s, Z5_NOR_READ);
+        return;
+    }
+    switch (s->nor_state) {
+    case Z5_NOR_READ:
+    case Z5_NOR_AUTOSELECT:
+    case Z5_NOR_CFI:
+        if (v == 0x98 && word == 0x55) {
+            if (s->nor_state != Z5_NOR_CFI) { fprintf(stderr, "Z5_NOR_CFI_QUERY\n"); }
+            z5_nor_set_mode(s, Z5_NOR_CFI);
+        } else if (v == 0xaa && word == 0x555) {
+            z5_nor_set_mode(s, Z5_NOR_UNLOCK1);
+        } else {
+            z5_nor_stop(s, off, v, "unexpected-command");
+        }
+        return;
+    case Z5_NOR_UNLOCK1:
+        if (v == 0x55 && word == 0x2aa) { s->nor_state = Z5_NOR_UNLOCK2; return; }
+        z5_nor_stop(s, off, v, "bad-unlock2");
+        return;
+    case Z5_NOR_UNLOCK2:
+        if (word == 0x555 && v == 0x90) {
+            fprintf(stderr, "Z5_NOR_AUTOSELECT\n");
+            z5_nor_set_mode(s, Z5_NOR_AUTOSELECT);
+        } else if (word == 0x555 && v == 0xa0) {
+            s->nor_state = Z5_NOR_PROGRAM;
+        } else if (word == 0x555 && v == 0x80) {
+            s->nor_state = Z5_NOR_ERASE_SETUP;
+        } else if (v == 0x25) {
+            s->nor_buf_sector = sector;
+            s->nor_state = Z5_NOR_BUFFER_COUNT;
+        } else {
+            z5_nor_stop(s, off, v, "unsupported-command");
+        }
+        return;
+    case Z5_NOR_PROGRAM:
+        if (z5_nor_block_ok(s, off, v, "boot-block-program")) {
+            z5_nor_program_word(s, off & ~1, v);
+            z5_nor_changed(s, off & ~1, 2);
+            z5_nor_set_mode(s, Z5_NOR_READ);
+        }
+        return;
+    case Z5_NOR_ERASE_SETUP:
+        if (v == 0xaa && word == 0x555) { s->nor_state = Z5_NOR_ERASE_UNLOCK1; return; }
+        z5_nor_stop(s, off, v, "bad-erase-unlock1");
+        return;
+    case Z5_NOR_ERASE_UNLOCK1:
+        if (v == 0x55 && word == 0x2aa) { s->nor_state = Z5_NOR_ERASE_UNLOCK2; return; }
+        z5_nor_stop(s, off, v, "bad-erase-unlock2");
+        return;
+    case Z5_NOR_ERASE_UNLOCK2:
+        if (v == 0x30) {
+            if (z5_nor_block_ok(s, off, v, "boot-block-erase")) {
+                memset(s->nor_data + sector, 0xff, Z5_NOR_BLOCK);
+                s->nor_erases++;
+                fprintf(stderr, "Z5_NOR_ERASE block=0x%03x addr=0x%08x erases=%" PRIu64 "\n",
+                        sector / Z5_NOR_BLOCK, Z5_NOR_BASE + sector, s->nor_erases);
+                z5_nor_changed(s, sector, Z5_NOR_BLOCK);
+                z5_nor_set_mode(s, Z5_NOR_READ);
+            }
+            return;
+        }
+        z5_nor_stop(s, off, v, v == 0x10 ? "chip-erase-refused" : "bad-erase-command");
+        return;
+    case Z5_NOR_BUFFER_COUNT:
+        if (sector != s->nor_buf_sector || v >= 512) { z5_nor_stop(s, off, v, "bad-buffer-count"); return; }
+        s->nor_buf_left = v + 1;
+        s->nor_buf_count = 0;
+        s->nor_state = Z5_NOR_BUFFER_DATA;
+        return;
+    case Z5_NOR_BUFFER_DATA:
+        if (sector != s->nor_buf_sector ||
+            (s->nor_buf_count && (off & ~0x3ffu) != (s->nor_buf_addr[0] & ~0x3ffu))) {
+            z5_nor_stop(s, off, v, "buffer-outside-page");
+            return;
+        }
+        s->nor_buf_addr[s->nor_buf_count] = off & ~1;
+        s->nor_buf_data[s->nor_buf_count++] = v;
+        if (!--s->nor_buf_left) { s->nor_state = Z5_NOR_BUFFER_CONFIRM; }
+        return;
+    case Z5_NOR_BUFFER_CONFIRM:
+        if (v != 0x29 || sector != s->nor_buf_sector) { z5_nor_stop(s, off, v, "bad-buffer-confirm"); return; }
+        if (!z5_nor_block_ok(s, s->nor_buf_addr[0], v, "boot-block-buffer-program")) { return; }
+        {
+            uint32_t lo = UINT32_MAX, hi = 0;
+            for (unsigned i = 0; i < s->nor_buf_count; i++) {
+                z5_nor_program_word(s, s->nor_buf_addr[i], s->nor_buf_data[i]);
+                lo = MIN(lo, s->nor_buf_addr[i]);
+                hi = MAX(hi, s->nor_buf_addr[i] + 2);
+            }
+            z5_nor_changed(s, lo, hi - lo);
+            fprintf(stderr, "Z5_NOR_BUFFER_PROGRAM addr=0x%08x words=%u\n", Z5_NOR_BASE + lo, s->nor_buf_count);
+        }
+        z5_nor_set_mode(s, Z5_NOR_READ);
+        return;
+    }
+}
+
+static void z5_nor_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+{
+    NikonLabState *s = opaque;
+    if (size == 1 || (off & 1)) {
+        z5_nor_stop(s, off, value, "byte-or-unaligned-write");
+        return;
+    }
+    z5_nor_write16(s, off, value);
+    if (size == 4) { z5_nor_write16(s, off + 2, value >> 16); }
+}
+
+static const MemoryRegionOps z5_nor_ops = {
+    .read = z5_nor_read,
+    .write = z5_nor_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+static void z5_nor_init(NikonLabState *s, MemoryRegion *sysmem, const char *path)
+{
+    gsize len = 0;
+    g_autofree gchar *data = NULL;
+    g_autoptr(GError) error = NULL;
+    if (!g_file_get_contents(path, &data, &len, &error)) {
+        error_report("Cannot read Z5_NOR_IMAGE: %s", error->message);
+        exit(1);
+    }
+    if (len != Z5_NOR_SIZE) {
+        error_report("Z5_NOR_IMAGE must be exactly 64 MiB (got %zu bytes)", (size_t)len);
+        exit(1);
+    }
+    memory_region_init_rom_device(&s->nor, NULL, &z5_nor_ops, s, "z5-nor", Z5_NOR_SIZE, &error_fatal);
+    s->nor_data = memory_region_get_ram_ptr(&s->nor);
+    memcpy(s->nor_data, data, len);
+    memory_region_add_subregion(sysmem, Z5_NOR_BASE, &s->nor);
+    if (!g_strcmp0(getenv("Z5_NOR_WRITEBACK"), "1")) {
+        s->nor_writeback = fopen(path, "r+b");
+        if (!s->nor_writeback) { error_report("Cannot open Z5_NOR_IMAGE for writeback"); exit(1); }
+    }
+    g_autofree gchar *digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256, (const guchar *)data, len);
+    fprintf(stderr, "Z5_NOR_IMAGE size=0x%x sha256=%s writeback=%u id=0089/227e-2223-2201 blocks=512x128KiB\n",
+            Z5_NOR_SIZE, digest, s->nor_writeback != NULL);
+}
+
 static void nikon_z5_init(MachineState *machine)
 {
     const bool boot_profile = true, platform_profile = true;
     const bool gic_v1 = nikon_z5_profile.gic_version == 1;
+    /* Z5_CPU_ACCURATE=1 (2026-11-27): the application CPU as the B21 probe measured it on the camera
+     * (z5mod-plus research/qemu/b21-probe-2026-11-27.md, DIAG14): Cortex-A7 r0p5 x2, MPIDR 0x80000F00 / F01,
+     * no VFP/NEON (CPACR cp10/cp11 RAZ/WI), L1 only (CLIDR 0x09200003, L1D 0x700FE01A, L1I 0x203FE009),
+     * PMCR 0x41072000, CBAR / GIC at 0x04300000, CNTFRQ 48 MHz, GIC with 5 priority bits (B23). Default
+     * (unset) stays the compat Cortex-A15 / GICv1 profile. */
+    const bool cpu_accurate = !g_strcmp0(getenv("Z5_CPU_ACCURATE"), "1");
+    const uint32_t gic_base = cpu_accurate ? 0x04300000u : nikon_z5_profile.cbar;
+    /* The camera has a GIC-400 (GICv2 + virtualization, B23). With QEMU's GICv2 model (revision 2, with or without
+     * EL2 / GICH) the C1.50 boot stalls after the first kernel tasks (2026-11-27 bisect: revision 2 alone is
+     * enough; revision 1 with 5 priority bits boots), so accurate mode keeps the revision 1 GIC without EL2 by
+     * default. Z5_ACC_GICV2=1 turns on revision 2 + EL2 + GICH/GICV for that investigation. */
+    const bool acc_gicv2 = cpu_accurate && !g_strcmp0(getenv("Z5_ACC_GICV2"), "1");
     const bool pattern = false, recovery_profile = true;
     const unsigned driver_fifo_depth = nikon_z5_profile.serial_fifo_depth;
     NikonLabState *s = g_new0(NikonLabState, 1);
@@ -3776,30 +4118,47 @@ static void nikon_z5_init(MachineState *machine)
             nikon_map_pool(sysmem, &s->z5_ram[i], &s->z5_ram_alias[i],
                         name, z5_regions[i].base, z5_regions[i].size);
         }
+        fprintf(stderr, "Z5_CPU_PROFILE %s cpu=%s gic=%08x\n", cpu_accurate ? "accurate" : "compat",
+                cpu_accurate ? (acc_gicv2 ? "cortex-a7 no-vfp mpidr=f0n l1-only gicv2+el2 prio5" : "cortex-a7 no-vfp mpidr=f0n l1-only gicv1 prio5") : machine->cpu_type, gic_base);
         fprintf(stderr, "Z5_RAM_PROFILE scatter=10034000..10034120 "
                 "runtime_window=c0000000..cd8a0000 physical_capacity_verified=0\n");
     }
     for (unsigned n = 0; n < machine->smp.cpus; n++) {
-        Object *cpu = object_new(machine->cpu_type);
+        Object *cpu = object_new(cpu_accurate ? ARM_CPU_TYPE_NAME("cortex-a7") : machine->cpu_type);
+        if (cpu_accurate) {
+            ARMCPU *acpu = ARM_CPU(cpu);
+            object_property_set_int(cpu, "mp-affinity", 0xf00 | n, &error_fatal);
+            object_property_set_bool(cpu, "vfp", false, &error_fatal);
+            object_property_set_bool(cpu, "vfp-d32", false, &error_fatal);
+            object_property_set_bool(cpu, "neon", false, &error_fatal);
+            SET_IDREG(&acpu->isar, CLIDR, 0x09200003);
+            acpu->ccsidr[0] = 0x700fe01a;      /* L1D 32 KiB 4-way 64 B */
+            acpu->ccsidr[1] = 0x203fe009;      /* L1I 32 KiB 2-way 32 B */
+            acpu->ccsidr[2] = 0;               /* no L2 */
+        }
         if (boot_profile) {
         /* Provisional placement: firmware discovers this through CBAR, not a
          * fixed literal. Its page table maps 20000000..2fffffff as device memory.
          * 10020324..40 uses CBAR+1000/+2000; this matches the A15 GICv2 layout. */
-        object_property_set_int(cpu, "reset-cbar", s->model->cbar, &error_fatal);
+        object_property_set_int(cpu, "reset-cbar", gic_base, &error_fatal);
         object_property_set_int(cpu, "cntfrq", s->model->timer_hz, &error_fatal);
-        if (gic_v1) { object_property_set_bool(cpu, "has_el2", false, &error_fatal); }
+        if (gic_v1 && !acc_gicv2) { object_property_set_bool(cpu, "has_el2", false, &error_fatal); }
         }
         qdev_realize(DEVICE(cpu), NULL, &error_fatal);
     }
     if (boot_profile) {
         DeviceState *priv = qdev_new(TYPE_A15MPCORE_PRIV);
         s->priv = A15MPCORE_PRIV(priv);
-        if (gic_v1) { qdev_prop_set_uint32(DEVICE(&s->priv->gic), "revision", 1); }
+        if (gic_v1 && !acc_gicv2) { qdev_prop_set_uint32(DEVICE(&s->priv->gic), "revision", 1); }
+        if (cpu_accurate) {
+            /* B23 camera (DIAG17/18): GIC-400 r2 (PID 0x490), 5 priority bits (0xFF reads back 0xF8). */
+            qdev_prop_set_uint32(DEVICE(&s->priv->gic), "num-priority-bits", 5);
+        }
         SysBusDevice *bus = SYS_BUS_DEVICE(priv);
         qdev_prop_set_uint32(priv, "num-cpu", machine->smp.cpus);
         qdev_prop_set_uint32(priv, "num-irq", 256);
         sysbus_realize_and_unref(bus, &error_fatal);
-        sysbus_mmio_map(bus, 0, s->model->cbar);
+        sysbus_mmio_map(bus, 0, gic_base);
         for (unsigned n = 0; n < machine->smp.cpus; n++) {
             DeviceState *cpu = DEVICE(qemu_get_cpu(n));
             sysbus_connect_irq(bus, n, qdev_get_gpio_in(cpu, ARM_CPU_IRQ));
@@ -3812,9 +4171,18 @@ static void nikon_z5_init(MachineState *machine)
     memory_region_init_io(&s->unknown, OBJECT(machine), &nikon_unknown_ops,
                           s, "z5-lab-unmodeled", UINT64_C(0x100000000));
     memory_region_add_subregion_overlap(sysmem, 0, &s->unknown, -100);
-    memory_region_init_rom(&s->main_rom, NULL, "z5-main-rom",
-                           0x02101000, &error_fatal);
-    memory_region_add_subregion(sysmem, s->model->main_base, &s->main_rom);
+    const char *nor_path = getenv("Z5_NOR_IMAGE");
+    if (nor_path) {
+        if (s->calibration_input) {
+            error_report("Z5_NOR_IMAGE already holds the adjustment data; drop Z5_SYNTHETIC_CALIBRATION");
+            exit(1);
+        }
+        z5_nor_init(s, sysmem, nor_path);
+    } else {
+        memory_region_init_rom(&s->main_rom, NULL, "z5-main-rom",
+                               0x02101000, &error_fatal);
+        memory_region_add_subregion(sysmem, s->model->main_base, &s->main_rom);
+    }
     /* Z5 software RAM windows are mapped above; native PTEs remain in use. */
     
     if (recovery_profile) {
@@ -3867,7 +4235,17 @@ static void nikon_z5_init(MachineState *machine)
             fprintf(stderr, "Z5_PATCHED_MAIN bytes=%zu sha256=%s report_verified_by_probe=1\n",
                     (size_t)length, digest);
         }
-        rom_add_blob_fixed("z5-main-payload", data, length, s->model->main_base);
+        if (s->nor_data) {
+            /* The NOR image must already carry exactly this MAIN at 0x10020000. */
+            uint32_t off = s->model->main_base - Z5_NOR_BASE;
+            if (length > Z5_NOR_SIZE - off || memcmp(s->nor_data + off, data, length)) {
+                error_report("Z5_NOR_IMAGE does not hold the given MAIN at 0x%08x", s->model->main_base);
+                exit(1);
+            }
+            fprintf(stderr, "Z5_NOR_MAIN_MATCH bytes=%zu\n", (size_t)length);
+        } else {
+            rom_add_blob_fixed("z5-main-payload", data, length, s->model->main_base);
+        }
         /* Initial RAM data is supplied explicitly by the function-test launcher.
          * The boot-probe profile omits those loader devices. */
     }

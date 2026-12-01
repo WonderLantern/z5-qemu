@@ -273,6 +273,26 @@ def trace_register_matches(filter_spec, regs):
     return filter_spec['start'] <= int(regs[filter_spec['register']], 16) < filter_spec['end']
 
 
+def q4_guest_settled(previous, hashes, menus, nonuniform, require_change, elapsed_ms, min_guest_ms, need=3):
+    """--q4-guest-settle: the last `need` captures, taken at fixed guest-time steps, show the same frame and the same
+    native menu page/row (None outside the menu), after the minimum guest observation time. Still a heuristic, but
+    it no longer depends on how much guest time a host-time slice happened to cover."""
+    if elapsed_ms < min_guest_ms or len(hashes) < need or len(menus) < need or not nonuniform:
+        return False
+    if len(set(hashes[-need:])) != 1 or any(m != menus[-1] for m in menus[-need:]):
+        return False
+    return not require_change or hashes[-1] != previous
+
+
+def q4_menu_key(snapshot):
+    """Comparable form of native_menu_snapshot(): page id and row, or the status when no page is decoded."""
+    if snapshot is None:
+        return None
+    if snapshot.get('status') != 'ok':
+        return snapshot.get('status')
+    return (snapshot['page']['page_id'], snapshot['page']['row'], snapshot.get('count'))
+
+
 def q4_frame_settled(previous, hashes, nonuniform, require_change, elapsed_ms=0, min_guest_ms=0):
     # Visual stability after a minimum observation window; this does not prove
     # that native asynchronous page work is idle.
@@ -292,11 +312,15 @@ def checked_ram_fixture(remote, records, reason, address, before, after):
 
 
 def validate_startup_environment(threshold, thermal_limit, measurement, thermal, fault):
-    """Accept only the C1.50 UI fixture values observed in the frozen baseline."""
-    if (threshold, thermal_limit, measurement, thermal, fault) != (
+    """Accept only the C1.50 UI fixture values observed in the frozen baseline, or (2026-12-01, --nor-image)
+    the camera's own limits from its NOR: settings loaded without the fault flag, a positive ADC minimum and a
+    thermal limit above the unmeasured temperature 0. Returns the ADC and temperature targets; None = no fixture."""
+    if (threshold, thermal_limit, measurement, thermal, fault) == (
             0, 0, b'\0\0', b'\0\0', b'\x01\0\0\0'):
-        raise ValueError('unexpected startup environment values; refusing synthetic fixtures')
-    return struct.pack('<h', threshold + 1), struct.pack('<h', thermal_limit - 1)
+        return struct.pack('<h', threshold + 1), struct.pack('<h', thermal_limit - 1)
+    if (measurement, thermal, fault) == (b'\0\0', b'\0\0', bytes(4)) and 0 < threshold < 0x7fff and thermal_limit > 0:
+        return struct.pack('<h', threshold + 1), None
+    raise ValueError('unexpected startup environment values; refusing synthetic fixtures')
 
 
 def write_observed_setting(call, prefix, key, value):
@@ -797,13 +821,13 @@ def run_display(remote, monitor, state, out, image):
                 return
             state['display_events'].append(row)
 
-    def call(name, function, payload, arguments, timeout=10, thumb=True):
+    def call(name, function, payload, arguments, timeout=10, thumb=True, only_thread=False):
         remote.sock.settimeout(timeout)
         packet = remote.command('?')
         row = dict(name=name, function=hex(function), completed=False)
         state['q3_calls'].append(row)
         try:
-            result = probe.call_fixture(adapter, packet, function, payload, arguments, thumb=thumb,
+            result = probe.call_fixture(adapter, packet, function, payload, arguments, thumb=thumb, only_thread=only_thread,
                 services={0x102E0B70: processing_failure} if state.get('skip_processing_init') else {},
                 observers={pc: (lambda connection, regs: observe(regs)) for pc in watches})
         except Exception:
@@ -917,10 +941,12 @@ def run_display(remote, monitor, state, out, image):
         adc_target, thermal_target = validate_startup_environment(threshold, thermal_limit, measurement, thermal, fault)
         checked_ram_fixture(remote, records, 'ADC0 above native startup minimum; synthetic measurement',
                             0xC1D4AB2A, measurement, adc_target)
-        checked_ram_fixture(remote, records, 'temperature below native startup maximum; synthetic measurement',
-                            0xC1D4AB10, thermal, thermal_target)
-        checked_ram_fixture(remote, records, 'settings initialization fault flag; no persistent storage modeled',
-                            0xC18A45F0, fault, bytes(4))
+        if thermal_target is not None:
+            checked_ram_fixture(remote, records, 'temperature below native startup maximum; synthetic measurement',
+                                0xC1D4AB10, thermal, thermal_target)
+        if fault != bytes(4):
+            checked_ram_fixture(remote, records, 'settings initialization fault flag; no persistent storage modeled',
+                                0xC18A45F0, fault, bytes(4))
     # C1.50 02000003 -> interface+18 (100699ae): completes the power report.
     # Unlike notification02000001, this sender copies the full word parameter.
     if state.get('q3_startup_assist'):
@@ -1199,6 +1225,49 @@ def run_display(remote, monitor, state, out, image):
         state['mailbox_self_test_result'] = run_isolated_mailbox_test(
             mailbox_test_call, remote.memory, mailbox_test_write)
         state['flag_self_test_result'] = run_isolated_flag_test(mailbox_test_call)
+    if state.get('nor_selftest'):
+        # 2026-12-01, --nor-image only: drive the stock NOR driver (RAM copy, RAM = ROM + 0xB0973F00) against the
+        # emulator's NOR model. Erase block 0x10A (0x12140000, blank in camera read-outs, first block after MAIN),
+        # program 128 words through the stock write-buffer path, read back, and record what the driver's init read
+        # from autoselect / CFI at 0xC1D3AE04. Only the run's private nor.bin changes.
+        pattern = bytes((i * 37 + 11) & 0xFF for i in range(256))
+        # Like the stock callers: enter write mode first (0x1211C766: 0x04264000 bit 3 = 0 and the NOR sections
+        # made writable in the page table), leave it afterwards (0x1211C780). Without it the first command write
+        # takes a permission fault. The other CPU stays stopped and IRQs are masked during these calls.
+        # The driver's command tables use VA 0x10000AAA etc., but with the MMU on VA 0x10000000..0x106FFFFF is the
+        # MAIN copy in RAM (B22: sections -> 0xCC400000) and 0x1211C7A0 changes only the section attributes, so the
+        # commands would land in RAM (the stock exception-log path that does reach the chip runs in another
+        # context). Diagnostic step: point those 7 sections at the NOR itself for the duration, restore afterwards.
+        ttbr0 = 0xC2A54000
+        sections = remote.memory(ttbr0 + 0x400, 7 * 4)
+        originals = struct.unpack('<7I', sections)
+        if any(e >> 20 != 0xCC4 + i or e & 3 != 2 for i, e in enumerate(originals)):
+            raise ValueError('unexpected MAIN-copy sections; NOR self-test refused')
+        identity = struct.pack('<7I', *((e & 0xFFFFF) | ((0x100 + i) << 20) for i, e in enumerate(originals)))
+        if remote.command(f'M{ttbr0 + 0x400:x},1c:' + identity.hex()) != 'OK':
+            raise RuntimeError('page-table write rejected')
+        call('nor_selftest_enter_write_mode', 0x1211C766 + 0xB0973F00, bytes(4), [], timeout=30, only_thread=True)
+        erase = call('nor_selftest_erase_block_10a', 0x1211C70A + 0xB0973F00, bytes(4), [0x10A, 1], timeout=30,
+                     only_thread=True)
+        program = call('nor_selftest_program_128_words', 0x1211C71E + 0xB0973F00, pattern,
+                       [0x12140000, ('scratch', 0), len(pattern) // 2], timeout=30, only_thread=True)
+        call('nor_selftest_leave_write_mode', 0x1211C780 + 0xB0973F00, bytes(4), [], timeout=30, only_thread=True)
+        chip_info = remote.memory(0xC1D3AE04, 0x20).hex()
+        # Restore the RAM-copy sections; leaving write mode again flushes the TLB with the restored entries.
+        current = struct.unpack('<7I', remote.memory(ttbr0 + 0x400, 7 * 4))
+        restored = struct.pack('<7I', *((o & 0xFFF00000) | (c & 0xFFFFF) for o, c in zip(originals, current)))
+        if remote.command(f'M{ttbr0 + 0x400:x},1c:' + restored.hex()) != 'OK':
+            raise RuntimeError('page-table restore rejected')
+        call('nor_selftest_flush_restored_sections', 0x1211C780 + 0xB0973F00, bytes(4), [], timeout=30,
+             only_thread=True)
+        if remote.memory(ttbr0 + 0x400, 7 * 4) != sections:
+            raise RuntimeError('MAIN-copy sections not restored')
+        readback = remote.memory(0x12140000, 0x200)
+        state['nor_selftest_result'] = dict(
+            erase_return=erase.get('return_r0'), program_return=program.get('return_r0'),
+            readback_matches=readback[:len(pattern)] == pattern,
+            rest_of_page_erased=readback[len(pattern):] == b'\xff' * (0x200 - len(pattern)),
+            driver_chip_info=chip_info, main_copy_sections_restored=True)
     if state.get('q4_keys'):
         # Q4: once the shooting screen is up (the early MENU press above lands
         # during startup), press native keys through the same AO entry
@@ -1245,8 +1314,41 @@ def run_display(remote, monitor, state, out, image):
                 guest_ms=struct.unpack('<I', remote.memory(0xC18EB388, 4))[0],
                 ui=ui, menu=menu, rgb_sha256=state['frames'][-1]['rgb_sha256'],
                 native_idle_verified=False))
+        guest_step = state.get('q4_guest_settle', 0)
+
+        def guest_ms_now():
+            return struct.unpack('<I', remote.memory(0xC18EB388, 4))[0]
+
+        def free_run_guest(frame_name, step_ms, deadline):
+            # Advance a fixed amount of guest time in short host slices, then capture one frame.
+            start = guest_ms_now()
+            while guest_elapsed_ms(start, guest_ms_now()) < step_ms:
+                free_run(frame_name + '-step', 0.1, capture_frame=False)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'{frame_name}: guest time did not advance within the host limit')
+            capture_output(frame_name)
+
+        def guest_menu_key():
+            return (q4_menu_key(native_menu_snapshot(remote))
+                    if shooting_ui_snapshot(remote)['application'] == 1 else None)
+
+        if guest_step:
+            # Before the first key: wait (in guest time) until the start screen itself is settled.
+            deadline = time.monotonic() + 60
+            pre_hashes, pre_menus, pre_start = [], [], guest_ms_now()
+            for k in range((state.get('q4_max_guest_ms', 60000) + guest_step - 1) // guest_step + 3):
+                run_to(0x100531BC)
+                free_run_guest(f'q4-00-start-{k}', guest_step, deadline)
+                pre_hashes.append(state['frames'][-1]['rgb_sha256'])
+                pre_menus.append(guest_menu_key())
+                if q4_guest_settled(None, pre_hashes, pre_menus, state['frames'][-1]['nonuniform'], False,
+                                    guest_elapsed_ms(pre_start, guest_ms_now()), 0):
+                    break
+            else:
+                raise RuntimeError('Q4 start screen did not settle within the guest observation budget')
+            state['q4_start_settle'] = dict(captures=len(pre_hashes), guest_ms=guest_ms_now(), menu=pre_menus[-1])
         for n, name in enumerate(state['q4_keys'], 1):
-            deadline = time.monotonic() + 30   # a fresh run_to budget per key
+            deadline = time.monotonic() + (90 if guest_step else 30)   # a fresh run_to budget per key
             if state.get('trace_card_context'):
                 state['card_context_phase'] = f'q4-{n:02d}-{name}'
             run_to(0x100531BC)
@@ -1271,12 +1373,20 @@ def run_display(remote, monitor, state, out, image):
             # the requested guest time before accepting visual stability. This
             # remains a heuristic, not proof of the application's idle state.
             hashes = []
+            menu_keys = []
             captures = max(12 if state.get('q4_require_change') else 4, (min_guest_ms + 499)//500 + 4)
+            if guest_step:
+                captures = max(captures, (max(min_guest_ms, 1) + guest_step - 1) // guest_step + 4,
+                               (state.get('q4_max_guest_ms', 60000) + guest_step - 1) // guest_step + 3)
             if expected_frame is not None or expected_menu is not None:
                 captures = max(captures, (state.get('q4_max_guest_ms', 60000) + 499)//500 + 4)
             for k in range(captures):
                 frame = f'q4-{n:02d}-{name}' + (f'-{k}' if k else '')
-                free_run(frame, .5)
+                if guest_step:
+                    run_to(0x100531BC)
+                    free_run_guest(frame, guest_step, deadline)
+                else:
+                    free_run(frame, .5)
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f'Q4 key {name} exceeded the host observation limit')
                 now_ms = struct.unpack('<I', remote.memory(0xC18EB388, 4))[0]
@@ -1288,8 +1398,14 @@ def run_display(remote, monitor, state, out, image):
                 hashes.append(state['frames'][-1]['rgb_sha256'])
                 elapsed_ms = guest_elapsed_ms(observation_start_ms, now_ms)
                 # a uniform (blank) frame is a transition, never a settled screen
-                visual_settled = q4_frame_settled(previous_hash, hashes, state['frames'][-1]['nonuniform'],
-                    state.get('q4_require_change', False), elapsed_ms, min_guest_ms)
+                if guest_step:
+                    menu_keys.append(guest_menu_key())
+                    visual_settled = q4_guest_settled(previous_hash, hashes, menu_keys,
+                        state['frames'][-1]['nonuniform'], state.get('q4_require_change', False), elapsed_ms,
+                        min_guest_ms)
+                else:
+                    visual_settled = q4_frame_settled(previous_hash, hashes, state['frames'][-1]['nonuniform'],
+                        state.get('q4_require_change', False), elapsed_ms, min_guest_ms)
                 if expected_menu is not None:
                     menu_observed = (native_menu_snapshot(remote) if shooting_ui_snapshot(remote)['application'] == 1 else None)
                 settled = (visual_settled and menu_expectation_met(expected_menu, menu_observed) and
@@ -1306,6 +1422,7 @@ def run_display(remote, monitor, state, out, image):
                 observation_start_guest_ms=observation_start_ms, observation_guest_ms=elapsed_ms,
                 min_guest_ms=min_guest_ms,
                 captures=len(hashes), ui_before=ui_before, ui_after=shooting_ui_snapshot(remote),
+                guest_settle_step_ms=guest_step, menu_key_after=(menu_keys[-1] if menu_keys else None),
                 **({'page_word_after': hex(struct.unpack('<I', remote.memory(0xC1819F90, 4))[0])}
                    if state.get('trace_card_context') else {})))
             if state.get('q4_menu_state'):
@@ -1319,6 +1436,70 @@ def run_display(remote, monitor, state, out, image):
                 if expected_menu is not None and not menu_expectation_met(expected_menu, menu_observed):
                     raise RuntimeError(f'Q4 key {name} did not reach expected menu page/row {expected_menu}; observed {menu_observed}')
                 raise RuntimeError(f'Q4 key {name} did not produce a stable frame within the observation budget')
+    if state.get('power_off'):
+        # 2026-12-01 (--power-off): release the power switch the way prepare_q3_startup pressed it (switch snapshot
+        # 0xC1F995C4, group 0 bit 0x200, stock submit 0x101ED678), then let the firmware run on its own and record
+        # what it does (NOR writes appear as Z5_NOR_* in qemu.log and in nor_image.changed_blocks). Last step of the
+        # run: if the firmware stops the machine, the error is recorded and the run ends here.
+        run_to(0x100531BC)
+        snapshot = bytearray(remote.memory(0xC1F995C4, 0x34))
+        word = struct.unpack_from('<I', snapshot)[0]
+        record = state['power_off_result'] = dict(switch_word_before=hex(word),
+            guest_ms_start=struct.unpack('<I', remote.memory(0xC18EB388, 4))[0], samples=[])
+        if not word & 0x200:
+            raise ValueError('power switch bit 0x200 not set; refusing the power-off step')
+        struct.pack_into('<I', snapshot, 0, word & ~0x200)
+        call('diagnostic_control_power_off', 0x101ED678, bytes(snapshot), [('scratch', 0)])
+        # The switch state alone does nothing (2026-12-01 run off1: 430 s guest time, no shutdown): on the camera EX
+        # starts the power-down handshake. Post the system controller's own shutdown command instead:
+        # 0x1005F450(cmd, param) builds the 0x1C-byte Sysc message and posts it; command 7 =
+        # eSyscCommandId_BSShutdown (table 0x11578064, routed to controller 0 = eSyscController_BootShutDown).
+        record['controller_before'] = remote.memory(0xC2090A38, 0x50).hex()
+        for cmd, param in state.get('power_off_sysc', [(7, 0)]):
+            run_to(0x100531BC)
+            if cmd == -1:
+                # Diagnostic fixture ("busy:<mask>"): clear these bits of the busy word 0xC1808744 as if the
+                # owning modules had gone idle. Not a model of the camera; used to see the later shutdown steps.
+                before = remote.memory(0xC1808744, 4)
+                after = struct.pack('<I', struct.unpack('<I', before)[0] & ~param)
+                checked_ram_fixture(remote, record.setdefault('fixtures', []),
+                                    f'diagnostic: busy bits {param:#x} cleared', 0xC1808744, before, after)
+                continue
+            if cmd == -2:
+                # Stand-in ("net:<mode>"): the emulator has no Wi-Fi/Bluetooth module, so NetworkApplicationService
+                # stays in its active mode from boot and keeps activity bit 0x2 (-> busy bit 0x10) set. Call the
+                # service's own mode setter 0x104EEFB4(_, mode); mode 0 clears bits 0x10 and 0x2 through the stock
+                # bookkeeping 0x104EE34A, which then clears the busy bit itself.
+                call(f'standin_network_service_mode_{param}', 0x104EEFB4, bytes(4), [0, param])
+            elif cmd == -3:
+                # Stand-in ("life:0"): LifeShareService.c sets busy bit 0x01000000 in modes 4/5 (0x1037AFFE) and
+                # clears it in its task loop (0x10379DBC) only after the wireless module confirms the stop. Report it
+                # idle through the same stock busy-clear entry the service uses (0x10423968 -> 0x1021C096).
+                call('standin_lifeshare_idle', 0x10423968, bytes(4), [0x01000000])
+            else:
+                call(f'diagnostic_sysc_{cmd:02x}_{param:x}', 0x1005F450, bytes(4), [cmd, param])
+            free_run('power-off-sysc', 1.0, capture_frame=False)
+            record.setdefault('controller_after', []).append(
+                dict(cmd=hex(cmd), param=param, state=remote.memory(0xC2090A38, 0x50).hex(),
+                     # 0x1027327E waits until busy word 0xC1808744 has no bits outside the allowed mask 0xC18809A0
+                     busy=remote.memory(0xC1808744, 8).hex(), allowed=remote.memory(0xC18809A0, 4).hex(),
+                     disconnect=remote.memory(0xC1880A5C, 12).hex(),
+                     activity=remote.memory(0xC18C95C8, 2).hex()))
+        end = time.monotonic() + state.get('power_off_seconds', 60)
+        try:
+            n = 0
+            while time.monotonic() < end:
+                free_run('power-off-step', 0.5, capture_frame=False)
+                n += 1
+                ms = struct.unpack('<I', remote.memory(0xC18EB388, 4))[0]
+                record['samples'].append(dict(host_s=round(time.monotonic() - end + state.get('power_off_seconds', 60), 1),
+                                              guest_ms=ms))
+                if n % 10 == 0:
+                    capture_output(f'power-off-{n // 10:02d}')
+            record['still_running_at_end'] = True
+        except Exception as exc:     # the firmware may stop or power down the machine
+            record['ended_with'] = f'{type(exc).__name__}: {exc}'
+            return
     for address, size in state.get('dump_ranges', []):
         # Opt-in diagnostic: guest RAM after the Q4 sequence (output/ only, never committed).
         (out / f'ram-{address:08x}-{size:x}.bin').write_bytes(remote.memory(address, size))

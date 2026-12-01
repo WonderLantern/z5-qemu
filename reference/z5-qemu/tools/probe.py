@@ -10,7 +10,8 @@ TRACE_WATCH = []
 ACTIVE_FIXTURE = None
 
 
-def call_fixture(remote, packet, function, payload, arguments, services=None, thumb=True, observers=None):
+def call_fixture(remote, packet, function, payload, arguments, services=None, thumb=True, observers=None,
+                 only_thread=False):
     """Call guest code in a paused task; track scheduler migration on return.
 
     Arguments can be integers or ('scratch', offset). No code bytes are patched.
@@ -40,7 +41,8 @@ def call_fixture(remote, packet, function, payload, arguments, services=None, th
     for reg, value in registers:
         struct.pack_into('<I', regs_bytes, 4 * reg, value)
     cpsr = struct.unpack_from('<I', regs_bytes, 64)[0]
-    struct.pack_into('<I', regs_bytes, 64, (cpsr | 0x20) if thumb else (cpsr & ~0x20))
+    struct.pack_into('<I', regs_bytes, 64, ((cpsr | 0x20) if thumb else (cpsr & ~0x20)) |
+                     (0xC0 if only_thread else 0))   # only_thread also masks IRQ/FIQ during the call
     assert remote.command('Z1,100202b4,4') == 'OK'
     assert remote.command('G' + regs_bytes.hex()) == 'OK'
     for pc in services:
@@ -55,7 +57,9 @@ def call_fixture(remote, packet, function, payload, arguments, services=None, th
     ACTIVE_FIXTURE['trace'] = trace
     ACTIVE_FIXTURE['scratch'] = hex(scratch)
     while True:
-        remote.send('c'); returned = remote.receive()
+        # only_thread: resume just the calling CPU (vCont), the other stays stopped. Needed when the called code
+        # takes the NOR out of read mode while the other core executes in place from it (z5 NOR self-test).
+        remote.send(f'vCont;c:{thread}' if only_thread else 'c'); returned = remote.receive()
         if 'thread:' not in returned:
             raise RuntimeError('Guest exited or stopped during diagnostic call: '+returned)
         return_thread = returned.split('thread:')[1].split(';')[0]
